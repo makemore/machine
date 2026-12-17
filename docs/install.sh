@@ -34,6 +34,7 @@ esac
 
 BINARY="mach-${OS}-${ARCH}"
 URL="https://github.com/${REPO}/releases/download/${VERSION}/${BINARY}"
+CHECKSUMS_URL="https://github.com/${REPO}/releases/download/${VERSION}/checksums.txt"
 
 echo ""
 echo "  ⚡ Installing mach ${VERSION}"
@@ -43,15 +44,59 @@ echo ""
 
 # Download
 TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+download() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --https-only -O "$2" "$1"
+  else
+    echo "Error: curl or wget required" >&2
+    exit 1
+  fi
+}
+
 echo "  📥 Downloading ${URL}..."
-if command -v curl >/dev/null 2>&1; then
-  curl -fsSL -o "${TMP}/mach" "${URL}"
-elif command -v wget >/dev/null 2>&1; then
-  wget -q -O "${TMP}/mach" "${URL}"
+download "${URL}" "${TMP}/mach"
+
+# Verify SHA-256 checksum before making executable or installing
+if [ -n "${MACH_SHA256:-}" ]; then
+  EXPECTED_SHA256="${MACH_SHA256}"
 else
-  echo "Error: curl or wget required"
+  echo "  🔒 Fetching checksums from ${CHECKSUMS_URL}..."
+  download "${CHECKSUMS_URL}" "${TMP}/checksums.txt"
+  EXPECTED_SHA256=$(awk -v f="${BINARY}" '$2 == f || $2 == "*" f { print $1; exit }' "${TMP}/checksums.txt")
+fi
+
+EXPECTED_SHA256=$(printf '%s' "${EXPECTED_SHA256}" | tr '[:upper:]' '[:lower:]')
+case "${EXPECTED_SHA256}" in
+  ''|*[!0-9a-f]*)
+    echo "Error: missing or invalid SHA-256 checksum for ${BINARY}" >&2
+    exit 1
+    ;;
+esac
+if [ "${#EXPECTED_SHA256}" -ne 64 ]; then
+  echo "Error: invalid SHA-256 checksum length for ${BINARY}" >&2
   exit 1
 fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA256=$(sha256sum "${TMP}/mach" | awk '{ print tolower($1) }')
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL_SHA256=$(shasum -a 256 "${TMP}/mach" | awk '{ print tolower($1) }')
+else
+  echo "Error: sha256sum or shasum is required to verify download integrity" >&2
+  exit 1
+fi
+
+if [ "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]; then
+  echo "Error: SHA-256 mismatch for ${BINARY}" >&2
+  echo "  expected: ${EXPECTED_SHA256}" >&2
+  echo "  actual:   ${ACTUAL_SHA256}" >&2
+  exit 1
+fi
+echo "  ✅ SHA-256 verified"
 
 chmod +x "${TMP}/mach"
 
@@ -62,8 +107,6 @@ else
   echo "  🔐 Need sudo to install to ${INSTALL_DIR}"
   sudo mv "${TMP}/mach" "${INSTALL_DIR}/mach"
 fi
-
-rm -rf "${TMP}"
 
 echo "  ✅ Installed mach to ${INSTALL_DIR}/mach"
 echo ""

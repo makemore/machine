@@ -9,15 +9,24 @@ import (
 // mockRunner records commands without executing them
 type mockRunner struct {
 	commands []string
+	stdins   []string
 }
 
 func (m *mockRunner) Exec(command string) error {
 	m.commands = append(m.commands, command)
+	m.stdins = append(m.stdins, "")
+	return nil
+}
+
+func (m *mockRunner) ExecWithStdin(command, stdin string) error {
+	m.commands = append(m.commands, command)
+	m.stdins = append(m.stdins, stdin)
 	return nil
 }
 
 func (m *mockRunner) CopyFile(localPath, remotePath string) error {
 	m.commands = append(m.commands, "COPY:"+localPath+"->"+remotePath)
+	m.stdins = append(m.stdins, "")
 	return nil
 }
 
@@ -277,16 +286,18 @@ func TestProvisionSetup_DockerInstall(t *testing.T) {
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
-	// Docker install should use get.docker.com, not apt
+	// Docker install should use Docker's signed APT repository (not curl | bash)
 	found := false
 	for _, cmd := range run.commands {
-		if containsStr(cmd, "get.docker.com") {
+		if containsStr(cmd, "download.docker.com") && containsStr(cmd, "signed-by=") {
 			found = true
-			break
+		}
+		if containsStr(cmd, "get.docker.com") || containsStr(cmd, "| bash") || containsStr(cmd, "| sudo bash") {
+			t.Errorf("docker install must not pipe curl to bash: %q", cmd)
 		}
 	}
 	if !found {
-		t.Errorf("docker install should use get.docker.com, got: %v", run.commands)
+		t.Errorf("docker install should use signed download.docker.com APT repo, got: %v", run.commands)
 	}
 }
 

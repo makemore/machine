@@ -85,6 +85,25 @@ func (g *GCPAdapter) mapImage(image string) string {
 	}
 }
 
+// createInstanceArgs returns the hardened gcloud compute instances create flags.
+func (g *GCPAdapter) createInstanceArgs(mf *machinefile.Machinefile) []string {
+	return []string{
+		"compute", "instances", "create", mf.Name,
+		"--zone", g.mapZone(mf.Region),
+		"--machine-type", g.mapMachineType(mf),
+		"--image", g.mapImage(mf.Image),
+		"--boot-disk-size", "20GB",
+		"--tags", "mach",
+		"--no-service-account",
+		"--no-scopes",
+		"--shielded-secure-boot",
+		"--shielded-vtpm",
+		"--shielded-integrity-monitoring",
+		"--metadata=enable-oslogin=TRUE",
+		"--format", "json",
+	}
+}
+
 // Create creates a GCE instance
 func (g *GCPAdapter) Create(mf *machinefile.Machinefile) error {
 	// Check if instance already exists
@@ -112,15 +131,7 @@ func (g *GCPAdapter) Create(mf *machinefile.Machinefile) error {
 
 	fmt.Printf("   ☁️  Creating %s in %s (image: %s)...\n", machineType, zone, image)
 
-	args := []string{
-		"compute", "instances", "create", mf.Name,
-		"--zone", zone,
-		"--machine-type", machineType,
-		"--image", image,
-		"--boot-disk-size", "20GB",
-		"--tags", "mach",
-		"--format", "json",
-	}
+	args := g.createInstanceArgs(mf)
 
 	output, err = g.gcloud(args...)
 	if err != nil {
@@ -161,7 +172,14 @@ func (g *GCPAdapter) Provision(mf *machinefile.Machinefile) error {
 		fmt.Printf("   🔧 Setting %d environment variable(s)...\n", len(mf.Env))
 		var envLines []string
 		for k, v := range mf.Env {
-			envLines = append(envLines, fmt.Sprintf("echo 'export %s=%q' | sudo tee -a /etc/environment > /dev/null", k, v))
+			if !validEnvKey(k) {
+				return fmt.Errorf("invalid environment variable name: %q", k)
+			}
+			if hasControlOrNewline(v) {
+				return fmt.Errorf("environment variable %q contains invalid control/newline characters", k)
+			}
+			line := fmt.Sprintf("export %s=%s", k, shellQuote(v))
+			envLines = append(envLines, fmt.Sprintf("printf '%%s\\n' %s | sudo tee -a /etc/environment > /dev/null", shellQuote(line)))
 		}
 		if err := g.execInVM(mf.Name, zone, strings.Join(envLines, " && ")); err != nil {
 			return fmt.Errorf("setting env vars: %w", err)
@@ -170,15 +188,18 @@ func (g *GCPAdapter) Provision(mf *machinefile.Machinefile) error {
 
 	for _, step := range mf.Setup {
 		if step.Install != "" {
+			if !validAptPackages(step.Install) {
+				return fmt.Errorf("invalid package specification: %q", step.Install)
+			}
 			fmt.Printf("   📦 Installing %s...\n", step.Install)
-			cmd := fmt.Sprintf("while sudo fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do sleep 3; done && sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y %s", step.Install)
+			cmd := aptInstall("sudo ", step.Install)
 			if err := g.execInVM(mf.Name, zone, cmd); err != nil {
 				return fmt.Errorf("installing %s: %w", step.Install, err)
 			}
 		}
 		if step.Clone != nil {
 			fmt.Printf("   📥 Cloning %s...\n", step.Clone.Repo)
-			cmd := fmt.Sprintf("git clone %s %s", step.Clone.Repo, step.Clone.Dest)
+			cmd := fmt.Sprintf("git clone -- %s %s", shellQuote(step.Clone.Repo), shellQuote(step.Clone.Dest))
 			if err := g.execInVM(mf.Name, zone, cmd); err != nil {
 				return fmt.Errorf("cloning %s: %w", step.Clone.Repo, err)
 			}

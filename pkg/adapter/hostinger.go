@@ -256,7 +256,7 @@ func (h *HostingerAdapter) waitForSSH(mf *machinefile.Machinefile, id int64) (*h
 		if vm.State != "running" || ip == "" {
 			continue
 		}
-		sshArgs := []string{"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=4", "-o", "BatchMode=yes"}
+		sshArgs := []string{"-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=4", "-o", "BatchMode=yes"}
 		if keyPath != "" {
 			sshArgs = append(sshArgs, "-i", keyPath)
 		}
@@ -340,7 +340,7 @@ func (h *HostingerAdapter) Create(mf *machinefile.Machinefile) error {
 }
 
 func (h *HostingerAdapter) execInVM(ip, command string, mf *machinefile.Machinefile) error {
-	args := []string{"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"}
+	args := []string{"-o", "StrictHostKeyChecking=accept-new"}
 	if keyPath := sshPrivateKeyPath(mf.SSHKey); keyPath != "" {
 		args = append(args, "-i", keyPath)
 	}
@@ -399,7 +399,7 @@ func (h *HostingerAdapter) Connect(mf *machinefile.Machinefile) error {
 	if err != nil {
 		return err
 	}
-	args := []string{"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"}
+	args := []string{"-o", "StrictHostKeyChecking=accept-new"}
 	if keyPath := sshPrivateKeyPath(mf.SSHKey); keyPath != "" {
 		args = append(args, "-i", keyPath)
 	}

@@ -91,24 +91,15 @@
       <UserAccounts>
         <LocalAccounts>
           <LocalAccount wcm:action="add">
-            <Name>User</Name>
+            <Name>{{.Username}}</Name>
             <Group>Administrators</Group>
             <Password>
-              <Value>User</Value>
+              <Value>{{.Password}}</Value>
               <PlainText>true</PlainText>
             </Password>
           </LocalAccount>
         </LocalAccounts>
       </UserAccounts>
-      <AutoLogon>
-        <Enabled>true</Enabled>
-        <Username>User</Username>
-        <Password>
-          <Value>User</Value>
-          <PlainText>true</PlainText>
-        </Password>
-        <LogonCount>1</LogonCount>
-      </AutoLogon>
       <FirstLogonCommands>
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
@@ -117,13 +108,18 @@
         </SynchronousCommand>
         <SynchronousCommand wcm:action="add">
           <Order>2</Order>
-          <CommandLine>powershell.exe -NoProfile -Command "Start-Service sshd; Set-Service -Name sshd -StartupType Automatic"</CommandLine>
-          <Description>Start and enable OpenSSH Server</Description>
+          <CommandLine>powershell.exe -NoProfile -Command "Set-Content -Path 'C:\ProgramData\ssh\administrators_authorized_keys' -Value '{{.SSHPublicKey}}' -Encoding ascii; icacls 'C:\ProgramData\ssh\administrators_authorized_keys' /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F'"</CommandLine>
+          <Description>Install caller-supplied SSH public key</Description>
         </SynchronousCommand>
         <SynchronousCommand wcm:action="add">
           <Order>3</Order>
-          <CommandLine>powershell.exe -NoProfile -Command "New-NetFirewallRule -Name sshd -DisplayName 'OpenSSH Server' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22"</CommandLine>
-          <Description>Allow SSH through firewall</Description>
+          <CommandLine>powershell.exe -NoProfile -Command "(Get-Content 'C:\ProgramData\ssh\sshd_config') -replace '^#?PasswordAuthentication.*', 'PasswordAuthentication no' | Set-Content 'C:\ProgramData\ssh\sshd_config'; Start-Service sshd; Set-Service -Name sshd -StartupType Automatic"</CommandLine>
+          <Description>Disable password auth and start OpenSSH Server</Description>
+        </SynchronousCommand>
+        <SynchronousCommand wcm:action="add">
+          <Order>4</Order>
+          <CommandLine>powershell.exe -NoProfile -Command "New-NetFirewallRule -Name sshd -DisplayName 'OpenSSH Server (Host Only)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -RemoteAddress 10.0.2.2"</CommandLine>
+          <Description>Allow SSH from QEMU host gateway only</Description>
         </SynchronousCommand>
       </FirstLogonCommands>
     </component>

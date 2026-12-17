@@ -323,7 +323,7 @@ func (h *HetznerAdapter) Create(mf *machinefile.Machinefile) error {
 	maxAttempts := 60
 	for i := 0; i < maxAttempts; i++ {
 		time.Sleep(3 * time.Second)
-		sshArgs := []string{"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+		sshArgs := []string{"-o", "StrictHostKeyChecking=accept-new",
 			"-o", "ConnectTimeout=3", "-o", "BatchMode=yes"}
 		if keyPath != "" {
 			sshArgs = append(sshArgs, "-i", keyPath)
@@ -425,7 +425,7 @@ func (h *HetznerAdapter) getServerIP(name string) (string, int64, error) {
 
 // execInVM runs a command on the server via SSH
 func (h *HetznerAdapter) execInVM(ip, command string) error {
-	cmd := exec.Command("ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+	cmd := exec.Command("ssh", "-o", "StrictHostKeyChecking=accept-new",
 		fmt.Sprintf("root@%s", ip), command)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -490,7 +490,7 @@ func (h *HetznerAdapter) Connect(mf *machinefile.Machinefile) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command("ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+	cmd := exec.Command("ssh", "-o", "StrictHostKeyChecking=accept-new",
 		fmt.Sprintf("root@%s", ip))
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout

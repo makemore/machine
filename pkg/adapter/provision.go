@@ -1,12 +1,70 @@
 package adapter
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
+	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/makemore/machine/pkg/machinefile"
 )
+
+var (
+	reUsername    = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	reEnvKey      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	reServiceName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$`)
+	reSwapSize    = regexp.MustCompile(`^[0-9]+[GMK]?$`)
+	reAptPkg      = regexp.MustCompile(`^[a-z0-9][a-z0-9.+:-]*$`)
+	rePGIdent     = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
+	reNodeMajor   = regexp.MustCompile(`^[0-9]{1,3}$`)
+	reSHA256      = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+)
+
+// shellQuote wraps s in POSIX single quotes so it cannot be interpreted by a remote shell.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func validUsername(name string) bool    { return reUsername.MatchString(name) }
+func validEnvKey(key string) bool       { return reEnvKey.MatchString(key) }
+func validServiceName(name string) bool { return reServiceName.MatchString(name) }
+func validSwapSize(size string) bool    { return reSwapSize.MatchString(size) }
+func validPGIdent(ident string) bool    { return rePGIdent.MatchString(ident) }
+func validNodeMajor(ver string) bool    { return reNodeMajor.MatchString(ver) }
+func validSHA256(sum string) bool       { return reSHA256.MatchString(sum) }
+
+func hasControlOrNewline(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validAptPackages(packages string) bool {
+	fields := strings.Fields(packages)
+	if len(fields) == 0 {
+		return false
+	}
+	for _, pkg := range fields {
+		if !reAptPkg.MatchString(pkg) {
+			return false
+		}
+	}
+	return true
+}
+
+func generateRandomSecret(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generating random secret: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
 
 // sshExec is kept for backward compat — wraps SSHRunner
 func sshExec(user, ip, command string) error {
@@ -42,10 +100,20 @@ func waitForApt(sudo string) string {
 		sudo, sudo, sudo, sudo)
 }
 
-// aptInstall returns a command to install packages via apt
+// aptInstall returns a command to install packages via apt.
+// Safe Debian package names are emitted directly; any unexpected token is shell-quoted.
 func aptInstall(sudo, packages string) string {
-	return fmt.Sprintf("%s && %sapt-get update -qq && %sDEBIAN_FRONTEND=noninteractive apt-get install -y %s",
-		waitForApt(sudo), sudo, sudo, packages)
+	fields := strings.Fields(packages)
+	safe := make([]string, 0, len(fields))
+	for _, pkg := range fields {
+		if reAptPkg.MatchString(pkg) {
+			safe = append(safe, pkg)
+		} else {
+			safe = append(safe, shellQuote(pkg))
+		}
+	}
+	return fmt.Sprintf("%s && %sapt-get update -qq && %sDEBIAN_FRONTEND=noninteractive apt-get install -y -- %s",
+		waitForApt(sudo), sudo, sudo, strings.Join(safe, " "))
 }
 
 // provisionCloud runs the full provisioning pipeline on a cloud VM via SSH
@@ -100,16 +168,25 @@ func provisionEnv(mf *machinefile.Machinefile, run CommandRunner, sudo string) e
 		return nil
 	}
 	fmt.Printf("   🔧 Setting %d environment variable(s)...\n", len(mf.Env))
+	keys := make([]string, 0, len(mf.Env))
+	for k := range mf.Env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
 	var lines []string
-	for k, v := range mf.Env {
-		escaped := strings.ReplaceAll(v, "'", "'\\''")
-		lines = append(lines, fmt.Sprintf("echo 'export %s='\\''%s'\\''' >> /etc/environment", k, escaped))
+	for _, k := range keys {
+		if !validEnvKey(k) {
+			return fmt.Errorf("invalid environment variable name: %q", k)
+		}
+		v := mf.Env[k]
+		if hasControlOrNewline(v) {
+			return fmt.Errorf("environment variable %q contains invalid control/newline characters", k)
+		}
+		entry := fmt.Sprintf("export %s=%s", k, shellQuote(v))
+		lines = append(lines, fmt.Sprintf("printf '%%s\\n' %s | %stee -a /etc/environment > /dev/null", shellQuote(entry), sudo))
 	}
-	cmd := strings.Join(lines, " && ")
-	if sudo != "" {
-		cmd = sudo + "bash -c '" + strings.ReplaceAll(cmd, "'", "'\\''") + "'"
-	}
-	return run.Exec(cmd)
+	return run.Exec(strings.Join(lines, " && "))
 }
 
 // hasDockerInstall checks if docker is in the setup steps
@@ -129,32 +206,64 @@ func provisionUsers(mf *machinefile.Machinefile, run CommandRunner, sudo string)
 	}
 	fmt.Printf("   👤 Creating %d user(s)...\n", len(mf.Users))
 	for _, u := range mf.Users {
+		if !validUsername(u.Username) {
+			return fmt.Errorf("invalid username: %q", u.Username)
+		}
 		shell := u.Shell
 		if shell == "" {
 			shell = "/bin/bash"
 		}
+		if hasControlOrNewline(shell) || !strings.HasPrefix(shell, "/") {
+			return fmt.Errorf("invalid shell for user %q", u.Username)
+		}
+		if hasControlOrNewline(u.PublicKey) {
+			return fmt.Errorf("invalid public key for user %q", u.Username)
+		}
+		if hasControlOrNewline(u.GithubPAT) {
+			return fmt.Errorf("invalid GitHub PAT for user %q", u.Username)
+		}
+
+		qUser := shellQuote(u.Username)
+		qShell := shellQuote(shell)
+		homeDir := "/home/" + u.Username
+		qHome := shellQuote(homeDir)
+		qSSHDir := shellQuote(homeDir + "/.ssh")
+		qAuthKeys := shellQuote(homeDir + "/.ssh/authorized_keys")
 		sudoEnabled := u.Sudo == nil || *u.Sudo
 
 		var cmds []string
 		// Create user if not exists, or update shell if already exists
-		cmds = append(cmds, fmt.Sprintf("id -u %s >/dev/null 2>&1 && %susermod -s %s %s || %suseradd -m -s %s %s", u.Username, sudo, shell, u.Username, sudo, shell, u.Username))
+		cmds = append(cmds, fmt.Sprintf("id -u %s >/dev/null 2>&1 && %susermod -s %s %s || %suseradd -m -s %s %s",
+			qUser, sudo, qShell, qUser, sudo, qShell, qUser))
 		// Ensure home directory exists (for pre-existing users like Lima default)
-		cmds = append(cmds, fmt.Sprintf("%smkdir -p /home/%s", sudo, u.Username))
+		cmds = append(cmds, fmt.Sprintf("%smkdir -p %s", sudo, qHome))
 		if sudoEnabled {
-			cmds = append(cmds, fmt.Sprintf("%susermod -aG sudo %s", sudo, u.Username))
-			cmds = append(cmds, fmt.Sprintf("echo '%s ALL=(ALL) NOPASSWD:ALL' | %stee /etc/sudoers.d/%s > /dev/null", u.Username, sudo, u.Username))
+			sudoersFile := shellQuote("/etc/sudoers.d/" + u.Username)
+			sudoersRule := shellQuote(fmt.Sprintf("%s ALL=(ALL) NOPASSWD:ALL", u.Username))
+			cmds = append(cmds, fmt.Sprintf("%susermod -aG sudo %s", sudo, qUser))
+			cmds = append(cmds, fmt.Sprintf("printf '%%s\\n' %s | %stee %s > /dev/null && %schmod 440 %s",
+				sudoersRule, sudo, sudoersFile, sudo, sudoersFile))
 		}
-		cmds = append(cmds, fmt.Sprintf("%smkdir -p /home/%s/.ssh", sudo, u.Username))
-		cmds = append(cmds, fmt.Sprintf("echo '%s' | %stee /home/%s/.ssh/authorized_keys > /dev/null", u.PublicKey, sudo, u.Username))
-		cmds = append(cmds, fmt.Sprintf("%schmod 700 /home/%s/.ssh && %schmod 600 /home/%s/.ssh/authorized_keys", sudo, u.Username, sudo, u.Username))
-		if u.GithubPAT != "" {
-			cmds = append(cmds, fmt.Sprintf("echo 'https://%s:%s@github.com' | %stee /home/%s/.git-credentials > /dev/null", u.Username, u.GithubPAT, sudo, u.Username))
-			cmds = append(cmds, fmt.Sprintf("%ssu - %s -c 'git config --global credential.helper store'", sudo, u.Username))
-		}
-		cmds = append(cmds, fmt.Sprintf("%schown -R %s:%s /home/%s", sudo, u.Username, u.Username, u.Username))
+		cmds = append(cmds, fmt.Sprintf("%smkdir -p %s", sudo, qSSHDir))
+		cmds = append(cmds, fmt.Sprintf("printf '%%s\\n' %s | %stee %s > /dev/null",
+			shellQuote(u.PublicKey), sudo, qAuthKeys))
+		cmds = append(cmds, fmt.Sprintf("%schmod 700 %s && %schmod 600 %s", sudo, qSSHDir, sudo, qAuthKeys))
+		cmds = append(cmds, fmt.Sprintf("%schown -R %s:%s %s", sudo, qUser, qUser, qHome))
 
 		if err := run.Exec(strings.Join(cmds, " && ")); err != nil {
 			return fmt.Errorf("creating user %s: %w", u.Username, err)
+		}
+
+		if u.GithubPAT != "" {
+			// Write .git-credentials via stdin with umask 077 / mode 0600 so the PAT never appears in argv.
+			credPath := shellQuote(homeDir + "/.git-credentials")
+			credCmd := fmt.Sprintf(
+				"%ssh -c 'umask 077 && cat > \"$1\" && chmod 600 \"$1\" && chown \"$2:$2\" \"$1\"' _ %s %s && %ssu - %s -c 'git config --global credential.helper store'",
+				sudo, credPath, qUser, sudo, qUser)
+			credLine := fmt.Sprintf("https://%s:%s@github.com\n", u.Username, u.GithubPAT)
+			if err := run.ExecWithStdin(credCmd, credLine); err != nil {
+				return fmt.Errorf("configuring git credentials for user %s: %w", u.Username, err)
+			}
 		}
 		fmt.Printf("   ✅ User '%s' created\n", u.Username)
 	}
@@ -169,6 +278,13 @@ func finalizeUsers(mf *machinefile.Machinefile, run CommandRunner, sudo string) 
 	}
 	dockerInstalled := hasDockerInstall(mf)
 	for _, u := range mf.Users {
+		if !validUsername(u.Username) {
+			return fmt.Errorf("invalid username: %q", u.Username)
+		}
+		qUser := shellQuote(u.Username)
+		qOmz := shellQuote("/home/" + u.Username + "/.oh-my-zsh")
+		qZshrc := shellQuote("/home/" + u.Username + "/.zshrc")
+
 		var cmds []string
 		shell := u.Shell
 		if shell == "" {
@@ -177,19 +293,19 @@ func finalizeUsers(mf *machinefile.Machinefile, run CommandRunner, sudo string) 
 
 		// Add to docker group now that docker is installed
 		if dockerInstalled {
-			cmds = append(cmds, fmt.Sprintf("getent group docker >/dev/null 2>&1 && %susermod -aG docker %s || true", sudo, u.Username))
+			cmds = append(cmds, fmt.Sprintf("getent group docker >/dev/null 2>&1 && %susermod -aG docker %s || true", sudo, qUser))
 		}
 
 		// Copy oh-my-zsh to user home now that setup has installed it
 		if shell == "/bin/zsh" {
 			cmds = append(cmds, fmt.Sprintf(
-				"if [ -d /root/.oh-my-zsh ] && [ ! -d /home/%s/.oh-my-zsh ]; then "+
-					"%scp -r /root/.oh-my-zsh /home/%s/.oh-my-zsh && "+
-					"%scp /root/.zshrc /home/%s/.zshrc 2>/dev/null || true && "+
-					"%schown -R %s:%s /home/%s/.oh-my-zsh /home/%s/.zshrc 2>/dev/null || true; "+
+				"if [ -d /root/.oh-my-zsh ] && [ ! -d %s ]; then "+
+					"%scp -r /root/.oh-my-zsh %s && "+
+					"%scp /root/.zshrc %s 2>/dev/null || true && "+
+					"%schown -R %s:%s %s %s 2>/dev/null || true; "+
 					"fi",
-				u.Username, sudo, u.Username, sudo, u.Username,
-				sudo, u.Username, u.Username, u.Username, u.Username))
+				qOmz, sudo, qOmz, sudo, qZshrc,
+				sudo, qUser, qUser, qOmz, qZshrc))
 		}
 
 		if len(cmds) > 0 {
@@ -201,7 +317,6 @@ func finalizeUsers(mf *machinefile.Machinefile, run CommandRunner, sudo string) 
 	return nil
 }
 
-
 // provisionSwap creates a swap file
 func provisionSwap(mf *machinefile.Machinefile, run CommandRunner, sudo string) error {
 	if mf.Swap == "" {
@@ -211,9 +326,12 @@ func provisionSwap(mf *machinefile.Machinefile, run CommandRunner, sudo string) 
 	size := strings.ToUpper(strings.TrimSpace(mf.Swap))
 	size = strings.ReplaceAll(size, "GB", "G")
 	size = strings.ReplaceAll(size, "MB", "M")
+	if !validSwapSize(size) {
+		return fmt.Errorf("invalid swap size: %q", mf.Swap)
+	}
 
 	cmd := fmt.Sprintf(`if [ -f /swapfile ]; then echo 'Swap already exists'; else %sfallocate -l %s /swapfile && %schmod 600 /swapfile && %smkswap /swapfile && %sswapon /swapfile && echo '/swapfile none swap sw 0 0' | %stee -a /etc/fstab > /dev/null && %ssysctl vm.swappiness=10 && echo 'vm.swappiness=10' | %stee -a /etc/sysctl.conf > /dev/null && echo 'Swap created'; fi`,
-		sudo, size, sudo, sudo, sudo, sudo, sudo, sudo)
+		sudo, shellQuote(size), sudo, sudo, sudo, sudo, sudo, sudo)
 	return run.Exec(cmd)
 }
 
@@ -249,6 +367,9 @@ findtime = 600' | %stee /etc/fail2ban/jail.local > /dev/null && %ssystemctl enab
 	ufwCmd := aptInstall(sudo, "ufw")
 	ufwCmd += fmt.Sprintf(" && %sufw default deny incoming && %sufw default allow outgoing && %sufw allow 22/tcp", sudo, sudo, sudo)
 	for _, port := range mf.Expose {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("invalid expose port: %d", port)
+		}
 		ufwCmd += fmt.Sprintf(" && %sufw allow %d/tcp", sudo, port)
 	}
 	ufwCmd += fmt.Sprintf(" && echo 'y' | %sufw enable", sudo)
@@ -280,65 +401,124 @@ func collectUsernames(mf *machinefile.Machinefile) []string {
 	return names
 }
 
-// installDocker installs Docker and adds users to docker group
+// installDocker installs Docker Engine from Docker's official signed APT repository (no curl | bash).
 func installDocker(mf *machinefile.Machinefile, run CommandRunner, sudo string) error {
 	fmt.Printf("   🐳 Installing Docker...\n")
-	cmd := fmt.Sprintf("%scurl -fsSL https://get.docker.com | %sbash", sudo, sudo)
+	cmd := fmt.Sprintf(
+		`%s && `+
+			`%sinstall -m 0755 -d /etc/apt/keyrings && `+
+			`. /etc/os-release && `+
+			`%scurl -fsSL --proto '=https' --tlsv1.2 "https://download.docker.com/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc && `+
+			`%schmod a+r /etc/apt/keyrings/docker.asc && `+
+			`printf 'deb [arch=%%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%%s %%s stable\n' "$(dpkg --print-architecture)" "${ID}" "${VERSION_CODENAME}" | %stee /etc/apt/sources.list.d/docker.list > /dev/null && `+
+			`%s`,
+		aptInstall(sudo, "ca-certificates curl gnupg"),
+		sudo, sudo, sudo, sudo,
+		aptInstall(sudo, "docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"))
 	if err := run.Exec(cmd); err != nil {
 		return fmt.Errorf("installing Docker: %w", err)
 	}
 	for _, u := range collectUsernames(mf) {
-		run.Exec(fmt.Sprintf("%susermod -aG docker %s", sudo, u))
+		if !validUsername(u) {
+			return fmt.Errorf("invalid username: %q", u)
+		}
+		run.Exec(fmt.Sprintf("%susermod -aG docker %s", sudo, shellQuote(u)))
 	}
 	run.Exec(fmt.Sprintf("%ssystemctl enable docker && %ssystemctl start docker", sudo, sudo))
 	return nil
 }
 
-// installPostgres installs PostgreSQL and creates a dev user/db
+// installPostgres installs PostgreSQL and creates a user/db without hardcoded weak credentials.
 func installPostgres(mf *machinefile.Machinefile, run CommandRunner, sudo string) error {
 	fmt.Printf("   🐘 Installing PostgreSQL...\n")
 	if err := run.Exec(aptInstall(sudo, "postgresql postgresql-contrib libpq-dev")); err != nil {
 		return fmt.Errorf("installing PostgreSQL: %w", err)
 	}
-	pgUser := "devuser"
-	pgPass := "devpass"
-	pgDB := "devdb"
-	if v, ok := mf.Env["POSTGRES_USER"]; ok {
+	pgUser := "app"
+	pgPass := ""
+	pgDB := "appdb"
+	if v, ok := mf.Env["POSTGRES_USER"]; ok && v != "" {
 		pgUser = v
 	}
-	if v, ok := mf.Env["POSTGRES_PASSWORD"]; ok {
+	if v, ok := mf.Env["POSTGRES_PASSWORD"]; ok && v != "" {
 		pgPass = v
 	}
-	if v, ok := mf.Env["POSTGRES_DB"]; ok {
+	if v, ok := mf.Env["POSTGRES_DB"]; ok && v != "" {
 		pgDB = v
 	}
-	pgCmd := fmt.Sprintf(`%ssu - postgres -c "psql -tc \"SELECT 1 FROM pg_roles WHERE rolname='%s'\" | grep -q 1 || psql -c \"CREATE USER %s WITH PASSWORD '%s' CREATEDB;\"" && %ssu - postgres -c "psql -tc \"SELECT 1 FROM pg_database WHERE datname='%s'\" | grep -q 1 || psql -c \"CREATE DATABASE %s OWNER %s;\""`,
-		sudo, pgUser, pgUser, pgPass, sudo, pgDB, pgDB, pgUser)
-	if err := run.Exec(pgCmd); err != nil {
+	if !validPGIdent(pgUser) {
+		return fmt.Errorf("invalid POSTGRES_USER identifier: %q", pgUser)
+	}
+	if !validPGIdent(pgDB) {
+		return fmt.Errorf("invalid POSTGRES_DB identifier: %q", pgDB)
+	}
+	generatedPass := false
+	if pgPass == "" {
+		var err error
+		pgPass, err = generateRandomSecret(24)
+		if err != nil {
+			return err
+		}
+		generatedPass = true
+	}
+	if hasControlOrNewline(pgPass) {
+		return fmt.Errorf("POSTGRES_PASSWORD contains invalid control/newline characters")
+	}
+
+	// Pass SQL over stdin so the password never appears in remote command argv or ps output.
+	sqlPass := strings.ReplaceAll(pgPass, "'", "''")
+	sqlScript := fmt.Sprintf(
+		"DO $$\nBEGIN\n"+
+			"  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN\n"+
+			"    CREATE ROLE %s WITH LOGIN PASSWORD '%s' CREATEDB;\n"+
+			"  END IF;\n"+
+			"END $$;\n"+
+			"SELECT 'CREATE DATABASE %s OWNER %s' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '%s')\\gexec\n",
+		pgUser, pgUser, sqlPass, pgDB, pgUser, pgDB)
+
+	pgCmd := fmt.Sprintf("%ssu - postgres -c 'psql -v ON_ERROR_STOP=1'", sudo)
+	if err := run.ExecWithStdin(pgCmd, sqlScript); err != nil {
 		fmt.Printf("   ⚠️  Postgres user/db setup failed (may already exist): %v\n", err)
+	}
+	if generatedPass {
+		// Persist generated credentials with mode 0600 on the VM without printing them.
+		pgpassCmd := fmt.Sprintf("%ssh -c 'umask 077 && cat > /root/.pgpass && chmod 600 /root/.pgpass'", sudo)
+		pgpassLine := fmt.Sprintf("localhost:5432:%s:%s:%s\n", pgDB, pgUser, pgPass)
+		if err := run.ExecWithStdin(pgpassCmd, pgpassLine); err != nil {
+			return fmt.Errorf("storing generated postgres credentials: %w", err)
+		}
+		fmt.Printf("   🔑 Generated random PostgreSQL password for user '%s' (saved to /root/.pgpass, mode 0600)\n", pgUser)
 	}
 	return nil
 }
 
-// installNodeJS installs Node.js via NodeSource
+// installNodeJS installs Node.js via NodeSource's official signed APT repository (no curl | bash).
 func installNodeJS(version string, run CommandRunner, sudo string) error {
-	ver := "lts"
+	ver := "22"
 	if strings.Contains(version, "-") {
 		parts := strings.SplitN(version, "-", 2)
 		if len(parts) == 2 && parts[1] != "" {
-			ver = parts[1]
+			if parts[1] == "lts" {
+				ver = "22"
+			} else {
+				ver = parts[1]
+			}
 		}
+	}
+	if !validNodeMajor(ver) {
+		return fmt.Errorf("invalid Node.js version: %q", version)
 	}
 	fmt.Printf("   📦 Installing Node.js %s...\n", ver)
 
-	var cmd string
-	if ver == "lts" {
-		cmd = fmt.Sprintf("%scurl -fsSL https://deb.nodesource.com/setup_lts.x | %sbash - && %s",
-			sudo, sudo, aptInstall(sudo, "nodejs"))
-	} else {
-		cmd = fmt.Sprintf("%scurl -fsSL https://deb.nodesource.com/setup_%s.x | %sbash - && %s",
-			sudo, ver, sudo, aptInstall(sudo, "nodejs"))
-	}
+	cmd := fmt.Sprintf(
+		`%s && `+
+			`%sinstall -m 0755 -d /etc/apt/keyrings && `+
+			`curl -fsSL --proto '=https' --tlsv1.2 https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | %sgpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg && `+
+			`printf 'deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_%s.x nodistro main\n' | %stee /etc/apt/sources.list.d/nodesource.list > /dev/null && `+
+			`%s`,
+		aptInstall(sudo, "ca-certificates curl gnupg"),
+		sudo, sudo, ver, sudo,
+		aptInstall(sudo, "nodejs"))
 	if err := run.Exec(cmd); err != nil {
 		return fmt.Errorf("installing Node.js: %w", err)
 	}
@@ -368,6 +548,9 @@ func provisionSetup(mf *machinefile.Machinefile, run CommandRunner, sudo string)
 				// Skip — handled by provisionConduit via the conduit: block
 				fmt.Printf("   🔌 conduitd: use the 'conduit:' block in Machinefile instead\n")
 			default:
+				if !validAptPackages(pkg) {
+					return fmt.Errorf("invalid package specification: %q", pkg)
+				}
 				fmt.Printf("   📦 Installing %s...\n", pkg)
 				if err := run.Exec(aptInstall(sudo, pkg)); err != nil {
 					return fmt.Errorf("installing %s: %w", pkg, err)
@@ -390,11 +573,16 @@ func provisionSetup(mf *machinefile.Machinefile, run CommandRunner, sudo string)
 			if _, err := os.Stat(step.Script); os.IsNotExist(err) {
 				return fmt.Errorf("script file not found: %s", step.Script)
 			}
-			remotePath := fmt.Sprintf("/tmp/mach-script-%d.sh", os.Getpid())
+			randSuffix, err := generateRandomSecret(8)
+			if err != nil {
+				return err
+			}
+			remotePath := fmt.Sprintf("/tmp/mach-script-%s.sh", randSuffix)
 			if err := run.CopyFile(step.Script, remotePath); err != nil {
 				return fmt.Errorf("copying script %s: %w", step.Script, err)
 			}
-			runCmd := fmt.Sprintf("chmod +x %s && %s%s", remotePath, sudo, remotePath)
+			qRemote := shellQuote(remotePath)
+			runCmd := fmt.Sprintf("chmod 700 %s && %s%s; rc=$?; rm -f %s; exit $rc", qRemote, sudo, qRemote, qRemote)
 			if err := run.Exec(runCmd); err != nil {
 				return fmt.Errorf("running script %s: %w", step.Script, err)
 			}
@@ -403,33 +591,53 @@ func provisionSetup(mf *machinefile.Machinefile, run CommandRunner, sudo string)
 	return nil
 }
 
-// cloneRepo handles git clone with branch and PAT support
+// cloneRepo handles git clone with branch and PAT support via GIT_ASKPASS (never embedding PATs in CLI args).
 func cloneRepo(c *machinefile.CloneSpec, mf *machinefile.Machinefile, run CommandRunner) error {
-	repo := c.Repo
-	fmt.Printf("   📥 Cloning %s...\n", repo)
+	if hasControlOrNewline(c.Repo) || hasControlOrNewline(c.Dest) || hasControlOrNewline(c.Branch) {
+		return fmt.Errorf("clone spec contains invalid control/newline characters")
+	}
+	if strings.HasPrefix(c.Branch, "-") {
+		return fmt.Errorf("invalid git branch: %q", c.Branch)
+	}
+	fmt.Printf("   📥 Cloning %s...\n", c.Repo)
 
+	pat := ""
 	if c.PATEnv != "" {
-		pat := mf.Env[c.PATEnv]
+		pat = mf.Env[c.PATEnv]
 		if pat == "" {
 			pat = os.Getenv(c.PATEnv)
 		}
-		if pat != "" {
-			repo = strings.Replace(repo, "https://", fmt.Sprintf("https://pat:%s@", pat), 1)
+		if hasControlOrNewline(pat) {
+			return fmt.Errorf("PAT from %q contains invalid control/newline characters", c.PATEnv)
 		}
 	}
 
-	branch := ""
+	branchFlag := ""
 	if c.Branch != "" {
-		branch = fmt.Sprintf(" -b %s", c.Branch)
+		branchFlag = fmt.Sprintf(" -b %s", shellQuote(c.Branch))
+	}
+	cloneArgs := fmt.Sprintf("%s -- %s %s", branchFlag, shellQuote(c.Repo), shellQuote(c.Dest))
+
+	if pat != "" {
+		// Pass PAT over stdin to a 0600 temp file and authenticate via a 0700 GIT_ASKPASS script
+		// cleaned up on exit so the PAT never appears in git argv, ps output, or .git/config.
+		cmd := fmt.Sprintf(
+			"umask 077 && PATFILE=$(mktemp) && ASKPASS=$(mktemp) && "+
+				"trap 'rm -f \"$PATFILE\" \"$ASKPASS\"' EXIT && "+
+				"cat > \"$PATFILE\" && "+
+				"printf '#!/bin/sh\\ncase \"$1\" in\\n  *Username*|*username*) printf \"%%s\\\\n\" \"x-access-token\" ;;\\n  *) cat \"$MACH_GIT_PAT_FILE\" ;;\\nesac\\n' > \"$ASKPASS\" && "+
+				"chmod 700 \"$ASKPASS\" && "+
+				"GIT_TERMINAL_PROMPT=0 MACH_GIT_PAT_FILE=\"$PATFILE\" GIT_ASKPASS=\"$ASKPASS\" git clone%s",
+			cloneArgs)
+		if err := run.ExecWithStdin(cmd, pat+"\n"); err != nil {
+			return fmt.Errorf("cloning %s: %w", c.Repo, err)
+		}
+		return nil
 	}
 
-	cmd := fmt.Sprintf("git clone%s %s %s", branch, repo, c.Dest)
+	cmd := "git clone" + cloneArgs
 	if err := run.Exec(cmd); err != nil {
 		return fmt.Errorf("cloning %s: %w", c.Repo, err)
-	}
-
-	if c.PATEnv != "" && repo != c.Repo {
-		run.Exec(fmt.Sprintf("cd %s && git remote set-url origin %s", c.Dest, c.Repo))
 	}
 	return nil
 }
@@ -440,12 +648,29 @@ func provisionServices(mf *machinefile.Machinefile, run CommandRunner, sudo stri
 		return nil
 	}
 	for _, svc := range mf.Services {
+		if !validServiceName(svc.Name) {
+			return fmt.Errorf("invalid service name: %q", svc.Name)
+		}
 		fmt.Printf("   ⚙️  Setting up service: %s\n", svc.Name)
 
 		if svc.Install != "" {
+			if !strings.HasPrefix(svc.Install, "https://") || hasControlOrNewline(svc.Install) {
+				return fmt.Errorf("service %q install URL must be a single-line https:// URL", svc.Name)
+			}
+			if svc.SHA256 != "" && !validSHA256(svc.SHA256) {
+				return fmt.Errorf("service %q has invalid sha256 digest", svc.Name)
+			}
 			fmt.Printf("   📥 Downloading %s...\n", svc.Install)
-			dlCmd := fmt.Sprintf("%scurl -fsSL -o /usr/local/bin/%s '%s' && %schmod +x /usr/local/bin/%s",
-				sudo, svc.Name, svc.Install, sudo, svc.Name)
+			binPath := shellQuote("/usr/local/bin/" + svc.Name)
+			verifyStep := ""
+			if svc.SHA256 != "" {
+				verifyStep = fmt.Sprintf(`printf '%%s  %%s\n' %s "$TMPBIN" | sha256sum -c - && `,
+					shellQuote(strings.ToLower(svc.SHA256)))
+			}
+			dlCmd := fmt.Sprintf(
+				`TMPBIN=$(mktemp) && trap 'rm -f "$TMPBIN"' EXIT && `+
+					`curl -fsSL --proto '=https' --tlsv1.2 -o "$TMPBIN" %s && %s%sinstall -m 0755 "$TMPBIN" %s`,
+				shellQuote(svc.Install), verifyStep, sudo, binPath)
 			if err := run.Exec(dlCmd); err != nil {
 				return fmt.Errorf("downloading %s: %w", svc.Name, err)
 			}
@@ -463,9 +688,22 @@ func provisionServices(mf *machinefile.Machinefile, run CommandRunner, sudo stri
 		if restart == "" {
 			restart = "always"
 		}
+		if hasControlOrNewline(workdir) || hasControlOrNewline(svcUser) || hasControlOrNewline(svc.Cmd) || hasControlOrNewline(restart) {
+			return fmt.Errorf("service %q contains invalid control/newline characters", svc.Name)
+		}
+
+		envKeys := make([]string, 0, len(svc.Env))
+		for k := range svc.Env {
+			envKeys = append(envKeys, k)
+		}
+		sort.Strings(envKeys)
 
 		var envLines string
-		for k, v := range svc.Env {
+		for _, k := range envKeys {
+			v := svc.Env[k]
+			if !validEnvKey(k) || hasControlOrNewline(v) {
+				return fmt.Errorf("service %q has invalid environment variable %q", svc.Name, k)
+			}
 			envLines += fmt.Sprintf("Environment=%s=%s\n", k, v)
 		}
 
@@ -484,14 +722,16 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target`, svc.Name, svcUser, workdir, svc.Cmd, restart, envLines)
 
-		writeCmd := fmt.Sprintf("echo '%s' | %stee /etc/systemd/system/%s.service > /dev/null",
-			strings.ReplaceAll(unit, "'", "'\\''"), sudo, svc.Name)
+		qUnitPath := shellQuote("/etc/systemd/system/" + svc.Name + ".service")
+		writeCmd := fmt.Sprintf("printf '%%s\\n' %s | %stee %s > /dev/null",
+			shellQuote(unit), sudo, qUnitPath)
 		if err := run.Exec(writeCmd); err != nil {
 			return fmt.Errorf("writing systemd unit for %s: %w", svc.Name, err)
 		}
 
+		qSvc := shellQuote(svc.Name)
 		startCmd := fmt.Sprintf("%ssystemctl daemon-reload && %ssystemctl enable %s && %ssystemctl start %s",
-			sudo, sudo, svc.Name, sudo, svc.Name)
+			sudo, sudo, qSvc, sudo, qSvc)
 		if err := run.Exec(startCmd); err != nil {
 			return fmt.Errorf("starting service %s: %w", svc.Name, err)
 		}
@@ -502,12 +742,20 @@ WantedBy=multi-user.target`, svc.Name, svcUser, workdir, svc.Cmd, restart, envLi
 
 const defaultConduitdURLBase = "https://downloads.myconduit.io/agent/latest/conduitd-linux-"
 
-// provisionConduit downloads and installs the conduitd agent as a systemd service
+// provisionConduit downloads and installs the conduitd agent as a systemd service.
+// Supply conduit.sha256 in the Machinefile to pin and strictly verify the binary digest;
+// otherwise, a sidecar <download_url>.sha256 checksum file is verified if published.
 func provisionConduit(mf *machinefile.Machinefile, run CommandRunner, sudo string) error {
 	if mf.Conduit == nil {
 		return nil
 	}
 	c := mf.Conduit
+	if hasControlOrNewline(c.DeviceID) || hasControlOrNewline(c.GatewayURL) || hasControlOrNewline(c.DownloadURL) {
+		return fmt.Errorf("conduit config contains invalid control/newline characters")
+	}
+	if c.SHA256 != "" && !validSHA256(c.SHA256) {
+		return fmt.Errorf("conduit config has invalid sha256 digest")
+	}
 	fmt.Printf("   🔌 Installing conduitd agent...\n")
 
 	dlURL := c.DownloadURL
@@ -515,19 +763,30 @@ func provisionConduit(mf *machinefile.Machinefile, run CommandRunner, sudo strin
 		// Auto-detect target arch by querying the remote host
 		dlURL = defaultConduitdURLBase + "amd64" // default
 	}
+	if !strings.HasPrefix(dlURL, "https://") {
+		return fmt.Errorf("conduit download_url must use https://")
+	}
 
 	// Stop existing conduitd if running (can't overwrite a running binary — ETXTBSY)
 	run.Exec(fmt.Sprintf("%ssystemctl stop conduitd 2>/dev/null || true; %srm -f /usr/local/bin/conduitd", sudo, sudo))
 
-	// Download the binary — detect arch on the target and pick the right URL
+	// Download to a temporary file over TLS >= 1.2, verify SHA-256 when pinned (or via sidecar if published),
+	// and atomically install to /usr/local/bin/conduitd.
+	verifyBlock := `if curl -fsSL --proto '=https' --tlsv1.2 -o "$TMPBIN.sha256" "${DL_URL}.sha256" 2>/dev/null; then EXPECTED=$(awk '{print $1; exit}' "$TMPBIN.sha256"); printf '%s  %s\n' "$EXPECTED" "$TMPBIN" | sha256sum -c -; fi`
+	if c.SHA256 != "" {
+		verifyBlock = fmt.Sprintf(`printf '%%s  %%s\n' %s "$TMPBIN" | sha256sum -c -`, shellQuote(strings.ToLower(c.SHA256)))
+	}
 	dlCmd := fmt.Sprintf(
-		`ARCH=$(%suname -m); `+
+		`ARCH=$(uname -m); `+
 			`case "$ARCH" in aarch64|arm64) DL_ARCH=arm64;; *) DL_ARCH=amd64;; esac; `+
-			`DL_URL='%s'; `+
-			`if echo "$DL_URL" | grep -q 'amd64'; then DL_URL=$(echo "$DL_URL" | sed "s/amd64/$DL_ARCH/"); fi; `+
+			`DL_URL=%s; `+
+			`if printf '%%s' "$DL_URL" | grep -q 'amd64'; then DL_URL=$(printf '%%s' "$DL_URL" | sed "s/amd64/$DL_ARCH/"); fi; `+
+			`TMPBIN=$(mktemp) && trap 'rm -f "$TMPBIN" "$TMPBIN.sha256"' EXIT && `+
 			`echo "   Downloading conduitd ($DL_ARCH)..." && `+
-			`%scurl -fsSL -o /usr/local/bin/conduitd "$DL_URL" && %schmod +x /usr/local/bin/conduitd`,
-		sudo, dlURL, sudo, sudo)
+			`curl -fsSL --proto '=https' --tlsv1.2 -o "$TMPBIN" "$DL_URL" && `+
+			`%s && `+
+			`%sinstall -m 0755 "$TMPBIN" /usr/local/bin/conduitd`,
+		shellQuote(dlURL), verifyBlock, sudo)
 	if err := run.Exec(dlCmd); err != nil {
 		return fmt.Errorf("downloading conduitd: %w", err)
 	}
@@ -553,8 +812,8 @@ Environment=CONDUIT_GATEWAY_URL=%s
 [Install]
 WantedBy=multi-user.target`, c.DeviceID, gwURL)
 
-	writeCmd := fmt.Sprintf("echo '%s' | %stee /etc/systemd/system/conduitd.service > /dev/null",
-		strings.ReplaceAll(unit, "'", "'\\''"), sudo)
+	writeCmd := fmt.Sprintf("printf '%%s\\n' %s | %stee /etc/systemd/system/conduitd.service > /dev/null",
+		shellQuote(unit), sudo)
 	if err := run.Exec(writeCmd); err != nil {
 		return fmt.Errorf("writing conduitd unit: %w", err)
 	}
@@ -569,16 +828,24 @@ WantedBy=multi-user.target`, c.DeviceID, gwURL)
 	return nil
 }
 
-
 // provisionReverseProxy installs Caddy and configures routes
 func provisionReverseProxy(mf *machinefile.Machinefile, run CommandRunner, sudo string) error {
 	if mf.ReverseProxy == nil || len(mf.ReverseProxy.Routes) == 0 {
 		return nil
 	}
+	if hasControlOrNewline(mf.ReverseProxy.Domain) || strings.ContainsAny(mf.ReverseProxy.Domain, "{}") {
+		return fmt.Errorf("invalid reverse_proxy domain: %q", mf.ReverseProxy.Domain)
+	}
+	for _, route := range mf.ReverseProxy.Routes {
+		if hasControlOrNewline(route.Path) || strings.ContainsAny(route.Path, "{}") ||
+			hasControlOrNewline(route.Target) || strings.ContainsAny(route.Target, "{}") {
+			return fmt.Errorf("invalid reverse_proxy route: path=%q target=%q", route.Path, route.Target)
+		}
+	}
 	fmt.Printf("   🌐 Setting up reverse proxy (Caddy)...\n")
 
-	installCmd := fmt.Sprintf(`%sapt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl && %scurl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | %sgpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null && %scurl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | %stee /etc/apt/sources.list.d/caddy-stable.list > /dev/null && %s`,
-		sudo, sudo, sudo, sudo, sudo, aptInstall(sudo, "caddy"))
+	installCmd := fmt.Sprintf(`%s && curl -1sLf --proto '=https' --tlsv1.2 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | %sgpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null && curl -1sLf --proto '=https' --tlsv1.2 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | %stee /etc/apt/sources.list.d/caddy-stable.list > /dev/null && %s`,
+		aptInstall(sudo, "debian-keyring debian-archive-keyring apt-transport-https curl gnupg"), sudo, sudo, aptInstall(sudo, "caddy"))
 	if err := run.Exec(installCmd); err != nil {
 		return fmt.Errorf("installing Caddy: %w", err)
 	}
@@ -604,8 +871,8 @@ func provisionReverseProxy(mf *machinefile.Machinefile, run CommandRunner, sudo 
 	}
 	caddyfile.WriteString("}\n")
 
-	writeCmd := fmt.Sprintf("echo '%s' | %stee /etc/caddy/Caddyfile > /dev/null",
-		strings.ReplaceAll(caddyfile.String(), "'", "'\\''"), sudo)
+	writeCmd := fmt.Sprintf("printf '%%s\\n' %s | %stee /etc/caddy/Caddyfile > /dev/null",
+		shellQuote(caddyfile.String()), sudo)
 	if err := run.Exec(writeCmd); err != nil {
 		return fmt.Errorf("writing Caddyfile: %w", err)
 	}
@@ -633,7 +900,7 @@ func provisionMOTD(mf *machinefile.Machinefile, run CommandRunner, ip, sudo stri
 	motd = strings.ReplaceAll(motd, "{{ .IP }}", ip)
 	motd = strings.ReplaceAll(motd, "{{.IP}}", ip)
 
-	cmd := fmt.Sprintf("echo '%s' | %stee /etc/motd > /dev/null && %schmod -x /etc/update-motd.d/* 2>/dev/null; true",
-		strings.ReplaceAll(motd, "'", "'\\''"), sudo, sudo)
+	cmd := fmt.Sprintf("printf '%%s\\n' %s | %stee /etc/motd > /dev/null && %schmod -x /etc/update-motd.d/* 2>/dev/null; true",
+		shellQuote(motd), sudo, sudo)
 	return run.Exec(cmd)
 }

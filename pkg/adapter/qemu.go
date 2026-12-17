@@ -1,8 +1,10 @@
 package adapter
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -17,6 +20,83 @@ import (
 
 	"github.com/makemore/machine/pkg/machinefile"
 )
+
+var reWinUsername = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,19}$`)
+
+func xmlEscape(s string) (string, error) {
+	var buf bytes.Buffer
+	if err := xml.EscapeText(&buf, []byte(s)); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+// renderAutounattendXML renders the embedded autounattend.xml template with caller-supplied
+// credentials and SSH public key. Hardcoded default passwords are never permitted.
+func renderAutounattendXML(username, password, sshPubKey string) ([]byte, error) {
+	username = strings.TrimSpace(username)
+	sshPubKey = strings.TrimSpace(sshPubKey)
+	if !reWinUsername.MatchString(username) {
+		return nil, fmt.Errorf("invalid Windows username: %q", username)
+	}
+	if len(password) < 12 || hasControlOrNewline(password) {
+		return nil, fmt.Errorf("Windows password must be at least 12 characters with no control characters")
+	}
+	if sshPubKey == "" || hasControlOrNewline(sshPubKey) || strings.Contains(sshPubKey, "'") {
+		return nil, fmt.Errorf("valid SSH public key is required for Windows unattended install")
+	}
+	if !strings.HasPrefix(sshPubKey, "ssh-") && !strings.HasPrefix(sshPubKey, "ecdsa-sha2-") && !strings.HasPrefix(sshPubKey, "sk-") {
+		return nil, fmt.Errorf("SSH public key must start with a recognized key type (e.g. ssh-ed25519)")
+	}
+
+	escUser, err := xmlEscape(username)
+	if err != nil {
+		return nil, err
+	}
+	escPass, err := xmlEscape(password)
+	if err != nil {
+		return nil, err
+	}
+	escKey, err := xmlEscape(sshPubKey)
+	if err != nil {
+		return nil, err
+	}
+
+	rendered := string(autounattendXML)
+	rendered = strings.ReplaceAll(rendered, "{{.Username}}", escUser)
+	rendered = strings.ReplaceAll(rendered, "{{.Password}}", escPass)
+	rendered = strings.ReplaceAll(rendered, "{{.SSHPublicKey}}", escKey)
+	if strings.Contains(rendered, "{{.") {
+		return nil, fmt.Errorf("autounattend.xml contains unresolved template placeholders")
+	}
+	var doc any
+	if err := xml.Unmarshal([]byte(rendered), &doc); err != nil {
+		return nil, fmt.Errorf("rendered autounattend.xml is invalid XML: %w", err)
+	}
+	return []byte(rendered), nil
+}
+
+func (q *QemuAdapter) vmUsername() string {
+	if u := strings.TrimSpace(os.Getenv("MACH_WINDOWS_USER")); u != "" {
+		return u
+	}
+	return "machadmin"
+}
+
+func (q *QemuAdapter) sshArgsForVM(mf *machinefile.Machinefile, extra ...string) []string {
+	dir := q.machineDir(mf.Name)
+	args := []string{
+		"-o", "StrictHostKeyChecking=accept-new",
+		"-o", "UserKnownHostsFile=" + filepath.Join(dir, "known_hosts"),
+		"-p", "2222",
+	}
+	if keyPath := sshPrivateKeyPath(mf.SSHKey); keyPath != "" {
+		args = append(args, "-i", keyPath)
+	}
+	args = append(args, extra...)
+	args = append(args, fmt.Sprintf("%s@localhost", q.vmUsername()))
+	return args
+}
 
 //go:embed autounattend.xml
 var autounattendXML []byte
@@ -312,7 +392,6 @@ func (q *QemuAdapter) downloadWindowsISO(dir, isoPath string) error {
 		"--max-connection-per-server=16",
 		"--max-concurrent-downloads=8",
 		"--continue=true",
-		"--check-certificate=false",
 		"--summary-interval=10")
 	ariaCmd.Stdout = os.Stdout
 	ariaCmd.Stderr = os.Stderr
@@ -482,7 +561,7 @@ func (q *QemuAdapter) startVM(mf *machinefile.Machinefile, withInstallMedia bool
 	if withInstallMedia {
 		// Unattended install: create autounattend ISO and attach everything
 		autounattendISO := filepath.Join(dir, "autounattend.iso")
-		if err := q.createAutounattendISO(dir, autounattendISO); err != nil {
+		if err := q.createAutounattendISO(mf, dir, autounattendISO); err != nil {
 			return fmt.Errorf("creating autounattend ISO: %w", err)
 		}
 
@@ -579,12 +658,11 @@ func (q *QemuAdapter) startVM(mf *machinefile.Machinefile, withInstallMedia bool
 		}
 
 		// Detect phase by probing ports
-		phase := q.detectPhase(cpuUsage)
+		phase := q.detectPhase(mf, cpuUsage)
 
-		// Try SSH
-		check := exec.Command("sshpass", "-p", "User", "ssh",
-			"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-			"-o", "ConnectTimeout=3", "-p", "2222", "User@localhost", "echo ok")
+		// Try SSH using key auth
+		checkArgs := append(q.sshArgsForVM(mf, "-o", "ConnectTimeout=3", "-o", "BatchMode=yes"), "echo ok")
+		check := exec.Command("ssh", checkArgs...)
 		if output, err := check.Output(); err == nil && strings.TrimSpace(string(output)) == "ok" {
 			fmt.Printf("\n   ✅ VM is ready (SSH on localhost:2222)\n")
 			return nil
@@ -603,10 +681,10 @@ func (q *QemuAdapter) startVM(mf *machinefile.Machinefile, withInstallMedia bool
 }
 
 // detectPhase tries to determine what the Windows VM is doing
-func (q *QemuAdapter) detectPhase(cpuUsage string) string {
+func (q *QemuAdapter) detectPhase(mf *machinefile.Machinefile, cpuUsage string) string {
 	// Try actual SSH banner exchange (not just port open — QEMU opens the port immediately)
-	sshBanner := exec.Command("ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-		"-o", "ConnectTimeout=1", "-o", "BatchMode=yes", "-p", "2222", "User@localhost", "exit")
+	bannerArgs := append(q.sshArgsForVM(mf, "-o", "ConnectTimeout=1", "-o", "BatchMode=yes"), "exit")
+	sshBanner := exec.Command("ssh", bannerArgs...)
 	sshOut, _ := sshBanner.CombinedOutput()
 	sshResult := string(sshOut)
 
@@ -635,17 +713,41 @@ func (q *QemuAdapter) detectPhase(cpuUsage string) string {
 	return "Waiting for UEFI firmware...                "
 }
 
-// createAutounattendISO creates a small ISO containing autounattend.xml
-func (q *QemuAdapter) createAutounattendISO(dir, isoPath string) error {
-	// Write the embedded XML to a temp directory
+// createAutounattendISO creates a small ISO containing a rendered autounattend.xml
+func (q *QemuAdapter) createAutounattendISO(mf *machinefile.Machinefile, dir, isoPath string) error {
+	if mf.SSHKey == "" {
+		return fmt.Errorf("an SSH public key (sshKey) is required for unattended Windows install")
+	}
+	pubKeyBytes, err := os.ReadFile(mf.SSHKey)
+	if err != nil {
+		return fmt.Errorf("reading SSH public key %s: %w", mf.SSHKey, err)
+	}
+	password := os.Getenv("MACH_WINDOWS_PASSWORD")
+	if password == "" {
+		password, err = generateRandomSecret(18)
+		if err != nil {
+			return err
+		}
+		passPath := filepath.Join(dir, "win_password")
+		if err := os.WriteFile(passPath, []byte(password+"\n"), 0600); err != nil {
+			return fmt.Errorf("storing generated VM password: %w", err)
+		}
+		fmt.Printf("   🔑 Generated Windows administrator password (saved to %s, mode 0600)\n", passPath)
+	}
+	rendered, err := renderAutounattendXML(q.vmUsername(), password, string(pubKeyBytes))
+	if err != nil {
+		return err
+	}
+
+	// Write the rendered XML to a private temp directory
 	tmpDir := filepath.Join(dir, "autounattend-tmp")
-	if err := os.MkdirAll(tmpDir, 0755); err != nil {
+	if err := os.MkdirAll(tmpDir, 0700); err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmpDir)
 
 	xmlPath := filepath.Join(tmpDir, "autounattend.xml")
-	if err := os.WriteFile(xmlPath, autounattendXML, 0644); err != nil {
+	if err := os.WriteFile(xmlPath, rendered, 0600); err != nil {
 		return err
 	}
 
@@ -676,10 +778,9 @@ func (q *QemuAdapter) getInstallCommand(pm, pkg string) string {
 }
 
 // execInVM runs a command inside the Windows VM via SSH
-func (q *QemuAdapter) execInVM(command string) error {
-	cmd := exec.Command("sshpass", "-p", "User",
-		"ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-		"-p", "2222", "User@localhost", command)
+func (q *QemuAdapter) execInVM(mf *machinefile.Machinefile, command string) error {
+	args := append(q.sshArgsForVM(mf), command)
+	cmd := exec.Command("ssh", args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -691,7 +792,7 @@ func (q *QemuAdapter) Provision(mf *machinefile.Machinefile) error {
 	if mf.PackageManager == "choco" {
 		fmt.Printf("   🍫 Ensuring Chocolatey is installed...\n")
 		chocoCheck := `powershell -Command "if (!(Get-Command choco -ErrorAction SilentlyContinue)) { Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1')) }"`
-		if err := q.execInVM(chocoCheck); err != nil {
+		if err := q.execInVM(mf, chocoCheck); err != nil {
 			return fmt.Errorf("installing Chocolatey: %w", err)
 		}
 	}
@@ -700,20 +801,20 @@ func (q *QemuAdapter) Provision(mf *machinefile.Machinefile) error {
 		if step.Install != "" {
 			fmt.Printf("   📦 Installing %s...\n", step.Install)
 			cmd := q.getInstallCommand(mf.PackageManager, step.Install)
-			if err := q.execInVM(cmd); err != nil {
+			if err := q.execInVM(mf, cmd); err != nil {
 				return fmt.Errorf("installing %s: %w", step.Install, err)
 			}
 		}
 		if step.Clone != nil {
 			fmt.Printf("   📥 Cloning %s...\n", step.Clone.Repo)
-			cmd := fmt.Sprintf("git clone %s %s", step.Clone.Repo, step.Clone.Dest)
-			if err := q.execInVM(cmd); err != nil {
+			cmd := fmt.Sprintf("git clone -- %s %s", shellQuote(step.Clone.Repo), shellQuote(step.Clone.Dest))
+			if err := q.execInVM(mf, cmd); err != nil {
 				return fmt.Errorf("cloning %s: %w", step.Clone.Repo, err)
 			}
 		}
 		if step.Cmd != "" {
 			fmt.Printf("   ▶️  Running: %s\n", step.Cmd)
-			if err := q.execInVM(step.Cmd); err != nil {
+			if err := q.execInVM(mf, step.Cmd); err != nil {
 				return fmt.Errorf("running cmd: %w", err)
 			}
 		}
@@ -726,7 +827,7 @@ func (q *QemuAdapter) Run(mf *machinefile.Machinefile) error {
 	for _, step := range mf.Run {
 		if step.Cmd != "" {
 			fmt.Printf("   ▶️  %s\n", step.Cmd)
-			if err := q.execInVM(step.Cmd); err != nil {
+			if err := q.execInVM(mf, step.Cmd); err != nil {
 				return err
 			}
 		}
@@ -753,9 +854,7 @@ func (q *QemuAdapter) Destroy(mf *machinefile.Machinefile) error {
 
 // Connect opens an SSH session to the Windows VM
 func (q *QemuAdapter) Connect(mf *machinefile.Machinefile) error {
-	cmd := exec.Command("sshpass", "-p", "User",
-		"ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-		"-p", "2222", "User@localhost")
+	cmd := exec.Command("ssh", q.sshArgsForVM(mf)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

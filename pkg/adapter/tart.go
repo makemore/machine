@@ -181,7 +181,7 @@ func (t *TartAdapter) execInVM(name, command string) error {
 
 	// SSH into the VM (Tart macOS VMs have SSH enabled with admin/admin by default)
 	cmd := exec.Command("sshpass", "-p", "admin",
-		"ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+		"ssh", "-o", "StrictHostKeyChecking=accept-new",
 		fmt.Sprintf("admin@%s", ip), wrappedCmd)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -216,7 +216,7 @@ func (t *TartAdapter) Connect(mf *machinefile.Machinefile) error {
 	ip := strings.TrimSpace(string(ipOutput))
 
 	cmd := exec.Command("sshpass", "-p", "admin",
-		"ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+		"ssh", "-o", "StrictHostKeyChecking=accept-new",
 		fmt.Sprintf("admin@%s", ip))
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout

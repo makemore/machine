@@ -36,9 +36,10 @@ type Machinefile struct {
 // When present, mach automatically downloads, installs, and starts conduitd
 // as a systemd service that connects back to the Conduit gateway.
 type ConduitSpec struct {
-	DeviceID   string `yaml:"device_id"`
-	GatewayURL string `yaml:"gateway_url"`
+	DeviceID    string `yaml:"device_id"`
+	GatewayURL  string `yaml:"gateway_url"`
 	DownloadURL string `yaml:"download_url,omitempty"` // defaults to official release
+	SHA256      string `yaml:"sha256,omitempty"`       // optional expected SHA-256 hex digest
 }
 
 // Resources defines CPU and memory allocation
@@ -68,6 +69,7 @@ type ServiceSpec struct {
 	Name    string            `yaml:"name"`
 	Cmd     string            `yaml:"cmd"`
 	Install string            `yaml:"install,omitempty"`
+	SHA256  string            `yaml:"sha256,omitempty"`
 	Workdir string            `yaml:"workdir,omitempty"`
 	User    string            `yaml:"user,omitempty"`
 	Env     map[string]string `yaml:"env,omitempty"`

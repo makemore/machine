@@ -252,7 +252,7 @@ func (d *DigitalOceanAdapter) getDroplet(name string) (int64, string, string, er
 
 // execInVM runs a command on the droplet via SSH
 func (d *DigitalOceanAdapter) execInVM(ip, command string) error {
-	cmd := exec.Command("ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+	cmd := exec.Command("ssh", "-o", "StrictHostKeyChecking=accept-new",
 		fmt.Sprintf("root@%s", ip), command)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -388,7 +388,7 @@ func (d *DigitalOceanAdapter) Create(mf *machinefile.Machinefile) error {
 		if err != nil || ip == "" || st != "active" {
 			continue
 		}
-		check := exec.Command("ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+		check := exec.Command("ssh", "-o", "StrictHostKeyChecking=accept-new",
 			"-o", "ConnectTimeout=3", "-o", "BatchMode=yes", fmt.Sprintf("root@%s", ip), "echo ok")
 		if output, err := check.Output(); err == nil && strings.TrimSpace(string(output)) == "ok" {
 			fmt.Printf("   ✅ Droplet ready at %s\n", ip)
@@ -459,7 +459,7 @@ func (d *DigitalOceanAdapter) Connect(mf *machinefile.Machinefile) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command("ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+	cmd := exec.Command("ssh", "-o", "StrictHostKeyChecking=accept-new",
 		fmt.Sprintf("root@%s", ip))
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
